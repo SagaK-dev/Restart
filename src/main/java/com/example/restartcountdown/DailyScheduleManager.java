@@ -44,25 +44,17 @@ public final class DailyScheduleManager {
         }
 
         ZonedDateTime now = ZonedDateTime.now(settings.zoneId());
-        ZonedDateTime todayStart = now.toLocalDate()
-                .atTime(settings.startTime())
+        ZonedDateTime todayStart = now.toLocalDate().atTime(settings.startTime())
                 .atZone(settings.zoneId());
-        ZonedDateTime todayEnd = todayStart.plusSeconds(settings.countdownSeconds());
-
-        // 2:45～3:00の途中でプラグインが有効化された場合は、残り時間から再開します。
-        if (!now.isBefore(todayStart) && now.isBefore(todayEnd)) {
-            long remaining = Math.max(
-                    1L,
-                    (Duration.between(now, todayEnd).toMillis() + 999L) / 1000L
-            );
-            startScheduledCountdown(settings, Math.toIntExact(remaining));
-            scheduleAt(settings, todayStart.plusDays(1));
-            return;
+        ZonedDateTime previousStart = now.toLocalDate().minusDays(1)
+                .atTime(settings.startTime()).atZone(settings.zoneId());
+        ZonedDateTime candidate = now.isBefore(todayStart) ? previousStart : todayStart;
+        int remaining = DailyWindow.remainingSeconds(now, candidate, settings.countdownSeconds());
+        if (remaining > 0) {
+            startScheduledCountdown(settings, remaining);
         }
-
-        ZonedDateTime nextStart = now.isBefore(todayStart)
-                ? todayStart
-                : todayStart.plusDays(1);
+        ZonedDateTime nextStart = now.isBefore(todayStart) ? todayStart
+                : now.toLocalDate().plusDays(1).atTime(settings.startTime()).atZone(settings.zoneId());
         scheduleAt(settings, nextStart);
     }
 
@@ -79,30 +71,36 @@ public final class DailyScheduleManager {
     }
 
     private void scheduleAt(ScheduleSettings settings, ZonedDateTime target) {
+        scheduleCheck(settings, target);
+        plugin.getLogger().info("次回の定期カウントダウン: " + target
+                + "（" + settings.countdownSeconds() + "秒間）");
+    }
+
+    private void scheduleCheck(ScheduleSettings settings, ZonedDateTime target) {
         ZonedDateTime now = ZonedDateTime.now(settings.zoneId());
+        // Short bounded waits prevent a whole day's server tick lag accumulating.
         long delayMillis = Math.max(0L, Duration.between(now, target).toMillis());
-        long delayTicks = Math.max(1L, (delayMillis + 49L) / 50L);
-
+        long delayTicks = Math.max(1L, Math.min(200L, (delayMillis + 49L) / 50L));
         scheduledTask = Bukkit.getScheduler().runTaskLater(plugin, () -> {
-            ScheduleSettings latest = readSettings();
-            if (latest != null
-                    && plugin.getConfig().getBoolean("scheduled-countdown.enabled", true)) {
-                startScheduledCountdown(latest, latest.countdownSeconds());
-                scheduleAt(
-                        latest,
-                        ZonedDateTime.now(latest.zoneId())
-                                .toLocalDate()
-                                .plusDays(1)
-                                .atTime(latest.startTime())
-                                .atZone(latest.zoneId())
-                );
+            if (!plugin.getConfig().getBoolean("scheduled-countdown.enabled", true)) return;
+            ZonedDateTime actual = ZonedDateTime.now(settings.zoneId());
+            if (actual.isBefore(target)) {
+                scheduleCheck(settings, target);
+                return;
             }
+            // Recompute from wall-clock time; never begin a missed event late.
+            int remaining = DailyWindow.remainingSeconds(actual, target, settings.countdownSeconds());
+            if (remaining > 0) {
+                startScheduledCountdown(settings, remaining);
+            } else {
+                plugin.getLogger().warning("定期カウントダウンの予定時間を過ぎたため、今回は実行しません。");
+            }
+            ZonedDateTime next = actual.toLocalDate().atTime(settings.startTime()).atZone(settings.zoneId());
+            if (!next.isAfter(actual)) {
+                next = actual.toLocalDate().plusDays(1).atTime(settings.startTime()).atZone(settings.zoneId());
+            }
+            scheduleAt(settings, next);
         }, delayTicks);
-
-        plugin.getLogger().info(
-                "次回の定期カウントダウン: " + target
-                        + "（" + settings.countdownSeconds() + "秒間）"
-        );
     }
 
     private void startScheduledCountdown(ScheduleSettings settings, int seconds) {
@@ -163,6 +161,8 @@ public final class DailyScheduleManager {
                 throw new IllegalArgumentException("post-action-minutesは0以上である必要があります。");
             }
 
+            Math.addExact(System.currentTimeMillis(), Math.multiplyExact(postActionMinutes, 60_000L));
+
             String reason = plugin.getConfig().getString(
                     "scheduled-countdown.reason",
                     "定期再起動のため"
@@ -187,7 +187,7 @@ public final class DailyScheduleManager {
                     reason,
                     action
             );
-        } catch (DateTimeException | IllegalArgumentException exception) {
+        } catch (DateTimeException | IllegalArgumentException | ArithmeticException exception) {
             plugin.getLogger().severe(
                     "定期カウントダウン設定が不正です: " + exception.getMessage()
             );
